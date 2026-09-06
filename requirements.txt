@@ -1,0 +1,47 @@
+# Pinned to the same versions the production face-worker service uses
+# (cloud/services/face-worker/requirements.txt in the main DouranEye repo),
+# so anything you optimize here is valid there too.
+#
+# IMPORTANT — insightface is intentionally NOT listed in this file. Verified
+# on this machine: insightface==1.0.1's own package metadata unconditionally
+# declares `Requires-Dist: opencv-python` (the full, GUI-capable build), with
+# no way to satisfy that with opencv-python-headless instead. If you
+# `pip install insightface` normally, pip will try to install a SECOND,
+# conflicting `cv2` implementation on top of opencv-python-headless below —
+# on Windows this fails outright (WinError 5 / Access is denied, confirmed
+# on this machine); on Linux it can silently "succeed" while leaving whichever
+# of the two `cv2` implementations was written to disk last, which may end
+# up needing libGL.so.1 that a minimal/server Ubuntu install may not have.
+# Install insightface separately, without letting pip touch its declared
+# opencv-python dependency:
+#     pip install -r requirements.txt
+#     pip install insightface==1.0.1 --no-deps
+# (install.sh in this folder does both steps in the right order and then
+# verifies opencv-python-headless is still the one actually importable.)
+# This exact same risk likely exists in
+# cloud/services/face-worker/requirements.txt in production too — worth
+# checking what `cv2.__file__`/`pip show opencv-python` actually resolve to
+# inside the running face-worker container.
+numpy==1.26.4
+Pillow>=10,<12
+opencv-python-headless==4.10.0.84
+
+# insightface's own real (non-opencv) dependencies, installed here so that
+# `pip install insightface --no-deps` afterward has nothing left to resolve.
+onnx>=1.16,<2
+tqdm>=4.60,<5
+requests>=2.31,<3
+scipy>=1.11,<2
+scikit-image>=0.22,<1
+
+# CPU ONNX Runtime. If plugin.face_recognition.compute_device is "gpu" in
+# config.yaml, uninstall this and install onnxruntime-gpu instead — see
+# README.md's GPU section (production pins onnxruntime-gpu==1.18.1).
+onnxruntime==1.18.1
+
+# This lab's own web server + config loading (not used by production, which
+# has its own FastAPI app in cloud/backend).
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29,<1
+python-multipart>=0.0.9   # required by FastAPI for the image-upload enroll endpoint
+PyYAML>=6,<7

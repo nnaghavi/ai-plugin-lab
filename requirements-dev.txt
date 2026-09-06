@@ -1,0 +1,4 @@
+# Only needed to run this lab's own test suite (tests/) — never needed to
+# actually run the lab (python run.py).
+-r requirements.txt
+httpx>=0.27,<1   # used by fastapi.testclient.TestClient in tests/test_server_integration.py

@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DouranEye AI Plugin Lab</title>
+<style>
+  /* No external stylesheets/scripts on purpose — this lab may run on a LAN
+     with no internet access, and should not depend on a CDN being reachable. */
+  :root {
+    color-scheme: light dark;
+    --bg: #12141a;
+    --panel: #1c1f27;
+    --border: #2c313d;
+    --text: #e7e9ee;
+    --muted: #9aa2b1;
+    --accent: #4f9dff;
+    --danger: #ff5d6c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    font-size: 14px;
+  }
+  header {
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  header h1 { font-size: 18px; margin: 0; }
+  header .subtitle { color: var(--muted); }
+  main {
+    display: grid;
+    grid-template-columns: minmax(480px, 1fr) 360px;
+    gap: 16px;
+    padding: 16px 20px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .panel h2 {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--muted);
+    margin: 0 0 10px;
+  }
+  #stream-wrap { position: relative; }
+  #stream {
+    width: 100%;
+    display: block;
+    border-radius: 6px;
+    background: #000;
+  }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 16px;
+    font-variant-numeric: tabular-nums;
+  }
+  .stats-grid div.label { color: var(--muted); }
+  label { display: block; margin: 10px 0 4px; color: var(--muted); }
+  input[type=text], input[type=number], input[type=file], select {
+    width: 100%;
+    padding: 6px 8px;
+    background: #10131a;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+  }
+  button {
+    margin-top: 10px;
+    padding: 7px 14px;
+    border-radius: 4px;
+    border: 1px solid var(--accent);
+    background: transparent;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  button:hover { background: var(--accent); color: #06131e; }
+  button.danger { border-color: var(--danger); color: var(--danger); }
+  button.danger:hover { background: var(--danger); color: #1a0407; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tabs button {
+    margin-top: 0;
+    flex: 1;
+    border-color: var(--border);
+    color: var(--muted);
+  }
+  .tabs button.active { border-color: var(--accent); color: var(--accent); }
+  .tab-body[hidden] { display: none; }
+  ul#people-list { list-style: none; margin: 0; padding: 0; }
+  ul#people-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  ul#people-list li:last-child { border-bottom: none; }
+  .muted { color: var(--muted); }
+  .msg { margin-top: 8px; font-size: 13px; }
+  .msg.ok { color: #6ee79a; }
+  .msg.err { color: var(--danger); }
+  .param-row { display: flex; align-items: center; gap: 8px; }
+  .param-row input { flex: 1; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>DouranEye &mdash; AI Plugin Lab</h1>
+  <span class="subtitle" id="plugin-name">plugin: &hellip;</span>
+</header>
+
+<main>
+  <!-- ============================== Left column: live view ============================== -->
+  <section>
+    <div class="panel">
+      <h2>Live view</h2>
+      <div id="stream-wrap">
+        <img id="stream" src="/stream.mjpg" alt="live annotated camera stream">
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Stats</h2>
+      <div class="stats-grid" id="stats-grid">
+        <!-- filled in by refreshStats() -->
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== Right column: controls ============================== -->
+  <section>
+    <div class="panel">
+      <h2>Add a new face</h2>
+      <div class="tabs">
+        <button type="button" class="active" data-tab="upload">From a photo</button>
+        <button type="button" data-tab="live">From live view</button>
+      </div>
+
+      <div class="tab-body" id="tab-upload">
+        <form id="form-enroll-image">
+          <label for="upload-name">Name</label>
+          <input type="text" id="upload-name" required placeholder="e.g. Ali Rezaei">
+          <label for="upload-file">Photo (one clear, front-facing face)</label>
+          <input type="file" id="upload-file" accept="image/*" required>
+          <button type="submit">Add face</button>
+        </form>
+      </div>
+
+      <div class="tab-body" id="tab-live" hidden>
+        <form id="form-enroll-track">
+          <label for="live-name">Name</label>
+          <input type="text" id="live-name" required placeholder="e.g. Ali Rezaei">
+          <label for="live-track">Face currently visible in the stream</label>
+          <select id="live-track"></select>
+          <button type="submit">Add face</button>
+        </form>
+        <p class="muted" style="margin-top:8px">
+          Only tracks that already have a usable recognition embedding are
+          listed here (the face must have been large/clear enough at least
+          once — see <code>recognition_min_face_size</code> below).
+        </p>
+      </div>
+
+      <div id="enroll-msg" class="msg"></div>
+    </div>
+
+    <div class="panel">
+      <h2>People in gallery</h2>
+      <ul id="people-list"><li class="muted">loading&hellip;</li></ul>
+      <button type="button" id="refresh-people">Refresh</button>
+    </div>
+
+    <div class="panel">
+      <h2>Live parameters</h2>
+      <p class="muted">Changes here apply immediately, without restarting the process.</p>
+      <div id="params-form"></div>
+      <button type="button" id="apply-params">Apply</button>
+      <div id="params-msg" class="msg"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+// No frameworks, no build step, no CDN — this whole app is this one file
+// plus the FastAPI routes in app/server.py.
+
+const PARAM_HELP = {
+  detection_min_face_size: "Smallest face box (px) worth tracking at all.",
+  recognition_min_face_size: "Smallest face box (px) worth recognizing. Must be >= detection_min_face_size.",
+  min_quality: "Crop quality gate (0-1): confidence/sharpness/size/brightness blend.",
+  emit_interval_seconds: "Minimum seconds between recognition attempts on the same track.",
+  recognition_threshold: "Cosine similarity needed to call it a match (0-1).",
+  recognition_candidate_limit: "Nearest-neighbor candidates considered (cosmetic at lab scale).",
+};
+
+async function refreshStats() {
+  try {
+    const response = await fetch('/api/stats');
+    const stats = await response.json();
+    renderStats(stats);
+    renderTrackPicker(stats.tracks || []);
+  } catch (err) {
+    // Server briefly unreachable (e.g. during a restart) - stay quiet and retry.
+  }
+}
+
+function renderStats(stats) {
+  const grid = document.getElementById('stats-grid');
+  const rows = [
+    ['connected', stats.connected],
+    ['fps', (stats.fps ?? 0).toFixed(1)],
+    ['detections', stats.detections ?? 0],
+    ['active tracks', stats.active_tracks ?? 0],
+    ['recognitions/frame', stats.recognitions_this_frame ?? 0],
+    ['detect+track ms', (stats.detect_track_ms ?? 0).toFixed(1)],
+    ['recognition ms', (stats.recognition_ms ?? 0).toFixed(1)],
+    ['capture error', stats.last_capture_error || '-'],
+  ];
+  grid.innerHTML = rows.map(([label, value]) =>
+    `<div class="label">${label}</div><div>${value}</div>`
+  ).join('');
+}
+
+function renderTrackPicker(tracks) {
+  const select = document.getElementById('live-track');
+  const previous = select.value;
+  const usable = tracks.filter(t => t.has_embedding);
+  select.innerHTML = usable.length
+    ? usable.map(t => `<option value="${t.track_id}">${t.label} [${t.track_id.slice(0,6)}]</option>`).join('')
+    : '<option value="">(no recognizable face visible right now)</option>';
+  if (usable.some(t => t.track_id === previous)) select.value = previous;
+}
+
+async function refreshPeople() {
+  const list = document.getElementById('people-list');
+  try {
+    const response = await fetch('/api/people');
+    const data = await response.json();
+    const people = data.people || [];
+    list.innerHTML = people.length
+      ? people.map(p => `
+          <li>
+            <span>${p.display_name} <span class="muted">(${p.template_count} template${p.template_count === 1 ? '' : 's'})</span></span>
+            <button type="button" class="danger" data-delete="${p.person_id}">Remove</button>
+          </li>`).join('')
+      : '<li class="muted">nobody enrolled yet</li>';
+  } catch (err) {
+    list.innerHTML = '<li class="muted">could not load people</li>';
+  }
+}
+
+document.getElementById('people-list').addEventListener('click', async (event) => {
+  const personId = event.target.getAttribute('data-delete');
+  if (!personId) return;
+  await fetch(`/api/people/${personId}`, { method: 'DELETE' });
+  refreshPeople();
+});
+document.getElementById('refresh-people').addEventListener('click', refreshPeople);
+
+// -- tabs -----------------------------------------------------------------
+document.querySelectorAll('.tabs button').forEach(button => {
+  button.addEventListener('click', () => {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+    button.classList.add('active');
+    document.getElementById('tab-upload').hidden = button.dataset.tab !== 'upload';
+    document.getElementById('tab-live').hidden = button.dataset.tab !== 'live';
+  });
+});
+
+// -- enroll: from photo -----------------------------------------------------
+document.getElementById('form-enroll-image').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const msg = document.getElementById('enroll-msg');
+  const name = document.getElementById('upload-name').value.trim();
+  const file = document.getElementById('upload-file').files[0];
+  if (!name || !file) return;
+  const body = new FormData();
+  body.append('display_name', name);
+  body.append('image', file);
+  msg.textContent = 'uploading...'; msg.className = 'msg';
+  try {
+    const response = await fetch('/api/enroll/image', { method: 'POST', body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'enrollment failed');
+    msg.textContent = `Added ${data.display_name}.`; msg.className = 'msg ok';
+    event.target.reset();
+    refreshPeople();
+  } catch (err) {
+    msg.textContent = err.message; msg.className = 'msg err';
+  }
+});
+
+// -- enroll: from live view --------------------------------------------------
+document.getElementById('form-enroll-track').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const msg = document.getElementById('enroll-msg');
+  const name = document.getElementById('live-name').value.trim();
+  const trackId = document.getElementById('live-track').value;
+  if (!name || !trackId) return;
+  msg.textContent = 'saving...'; msg.className = 'msg';
+  try {
+    const response = await fetch('/api/enroll/track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ display_name: name, track_id: trackId }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'enrollment failed');
+    msg.textContent = `Added ${data.display_name}.`; msg.className = 'msg ok';
+    event.target.reset();
+    refreshPeople();
+  } catch (err) {
+    msg.textContent = err.message; msg.className = 'msg err';
+  }
+});
+
+// -- live parameters ----------------------------------------------------------
+async function loadParams() {
+  const response = await fetch('/api/params');
+  const params = await response.json();
+  const form = document.getElementById('params-form');
+  form.innerHTML = Object.entries(params).map(([key, value]) => `
+    <label for="param-${key}">${key}</label>
+    <div class="param-row">
+      <input type="number" step="any" id="param-${key}" value="${value}">
+    </div>
+    <div class="muted" style="margin-bottom:4px">${PARAM_HELP[key] || ''}</div>
+  `).join('');
+}
+
+document.getElementById('apply-params').addEventListener('click', async () => {
+  const msg = document.getElementById('params-msg');
+  const inputs = document.querySelectorAll('#params-form input');
+  const payload = {};
+  inputs.forEach(input => {
+    const key = input.id.replace('param-', '');
+    payload[key] = Number(input.value);
+  });
+  msg.textContent = 'applying...'; msg.className = 'msg';
+  try {
+    const response = await fetch('/api/params', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      const data = await response.json();
+      throw new Error(data.detail || 'could not apply parameters');
+    }
+    msg.textContent = 'Applied.'; msg.className = 'msg ok';
+    loadParams();
+  } catch (err) {
+    msg.textContent = err.message; msg.className = 'msg err';
+  }
+});
+
+async function loadPluginName() {
+  const response = await fetch('/api/stats');
+  await response.json();
+  // plugin name isn't in /api/stats today; keep this simple and static.
+  document.getElementById('plugin-name').textContent = 'plugin: face-recognition';
+}
+
+loadPluginName();
+refreshStats();
+refreshPeople();
+loadParams();
+setInterval(refreshStats, 1000);
+</script>
+
+</body>
+</html>

@@ -1,0 +1,92 @@
+# DouranEye AI Plugin Lab — configuration
+#
+# Copy this file (e.g. to config.gpu.yaml) if you want to keep several
+# camera/model presets around, and pass the one you want with:
+#   python run.py --config config.gpu.yaml
+
+camera:
+  # rtsp://user:password@camera-ip:554/... — the camera and this machine
+  # must be reachable on the same LAN, since this lab has no Cloud/MediaMTX
+  # relay in between (unlike production).
+  rtsp_url: "rtsp://user:password@192.168.1.50:554/Streaming/Channels/101"
+
+  # How many frames per second this lab actually *processes*. The camera
+  # itself may deliver more; extra frames are read and discarded so the
+  # video decoder does not fall behind. Production's face-worker defaults
+  # to 3 FPS on its low-res profile (see cloud/services/face-worker in the
+  # main repo) — start here if you want a like-for-like performance
+  # comparison, then raise it to see how detection/recognition time scales.
+  target_fps: 5
+
+  # Frames are resized to this size before detection, same as production's
+  # FACE_FRAME_WIDTH/FACE_FRAME_HEIGHT. Use your camera's actual sub-stream
+  # resolution if it's already close to this to avoid an unnecessary resize.
+  frame_width: 1280
+  frame_height: 720
+
+  reconnect_seconds: 3
+
+server:
+  host: "0.0.0.0"   # 0.0.0.0 = reachable from other machines on your LAN too
+  port: 8000
+
+plugin:
+  # Only one plugin exists today. When group_detection / object_detection
+  # etc. are added under app/plugins/, switch which one runs by changing
+  # this name (see run.py's _PLUGIN_BUILDERS).
+  name: face_recognition
+
+  face_recognition:
+    # Same model files production uses. buffalo_l is licensed and NOT
+    # shipped with DouranEye or this lab — you must obtain and place it
+    # yourself. See models/README.md for exactly where these two files come
+    # from and where to put them.
+    detector_model: "models/buffalo_l/det_10g.onnx"
+    embedding_model: "models/buffalo_l/w600k_r50.onnx"
+
+    # "cpu" or "gpu". "gpu" requires onnxruntime-gpu and a working CUDA
+    # install — see README.md's GPU section before switching this.
+    compute_device: "cpu"
+    onnxruntime_providers: "CPUExecutionProvider"   # "CUDAExecutionProvider" for gpu
+
+    # --- Detector construction-time parameters. Changing these requires
+    # restarting run.py (they are baked into the ONNX Runtime session when
+    # the detector is built) — everything below this block can instead be
+    # changed live from the web UI's "Parameters" panel while the lab is
+    # running, no restart needed. ---
+    detector_score_threshold: 0.60
+    detector_input_width: 640
+    detector_input_height: 640
+    # Tiling splits the frame into overlapping regions and detects on each
+    # separately before merging — production uses this to find small/far
+    # faces at the cost of extra detector calls per frame. 1x1 disables it.
+    detector_tile_rows: 1
+    detector_tile_columns: 1
+    detector_tile_overlap: 0.20
+
+    # --- Live-tunable from here down (also editable from the web UI) ---
+
+    # Smallest face box (pixels, shorter side) worth tracking at all.
+    detection_min_face_size: 24
+    # Smallest face box worth spending a recognition (embedding) call on.
+    # Must be >= detection_min_face_size.
+    recognition_min_face_size: 40
+    # Crop quality gate (0-1, blend of detector confidence/sharpness/size/
+    # brightness — see face_pipeline.crop_quality). Lower = more crops pass,
+    # including blurrier/darker ones.
+    min_quality: 0.45
+    # Minimum seconds between two recognition attempts on the *same* track,
+    # unless quality improved enough (quality_improvement) or the face just
+    # became recognition_eligible for the first time.
+    emit_interval_seconds: 2.0
+    # Cosine similarity a candidate must reach to count as "matched" instead
+    # of "unknown". Lower = more matches, more false positives.
+    recognition_threshold: 0.48
+    # Nearest-neighbor candidates considered (production: Milvus top-K; here
+    # it's cosmetic on a lab-scale gallery — kept so the parameter panel
+    # maps 1:1 onto production's).
+    recognition_candidate_limit: 20
+
+    # Local face gallery — a JSON file standing in for production's
+    # Milvus + Postgres. Safe to delete to start over with nobody enrolled.
+    gallery_path: "data/gallery.json"
