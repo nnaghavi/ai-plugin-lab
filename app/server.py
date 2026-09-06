@@ -13,6 +13,7 @@ codebase.
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -24,8 +25,16 @@ from app.plugin_base import AIPlugin
 LOG = logging.getLogger("server")
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+UPLOAD_DIR = Path("data/uploads")
 
 _MJPEG_BOUNDARY = b"--frame"
+
+# Generous but bounded — this is a researcher's own test clips, not a
+# public upload form, but an unbounded upload could still fill the disk by
+# accident (e.g. picking the wrong file).
+_MAX_UPLOAD_VIDEO_BYTES = 500 * 1024 * 1024
+_ALLOWED_VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 def create_app(runner: PipelineRunner, plugin: AIPlugin) -> FastAPI:
@@ -38,12 +47,20 @@ def create_app(runner: PipelineRunner, plugin: AIPlugin) -> FastAPI:
     @app.get("/stream.mjpg")
     def stream() -> StreamingResponse:
         def generate():
+            # wait_for_next_jpeg (not get_latest_jpeg) is what keeps this
+            # from busy-looping: it actually blocks until the frame changes
+            # (a real update, or the "stopped" placeholder after Stop),
+            # instead of re-sending whatever's currently cached as fast as
+            # possible. See pipeline_runner.py's _frame_version comment for
+            # why get_latest_jpeg() alone can't do this once a frame always
+            # exists — confirmed as a real bug by watching the live view
+            # freeze on the last frame after clicking Stop before this fix.
+            version = None
             while True:
-                frame_bytes = runner.get_latest_jpeg(timeout=2.0)
+                frame_bytes, version = runner.wait_for_next_jpeg(version, timeout=2.0)
                 if frame_bytes is None:
-                    # Nothing decoded yet (camera still connecting) — keep
-                    # the connection open and try again rather than closing
-                    # the stream on the browser.
+                    # Nothing decoded yet at all — keep the connection open
+                    # and try again rather than closing the stream.
                     continue
                 yield (
                     _MJPEG_BOUNDARY
@@ -62,6 +79,67 @@ def create_app(runner: PipelineRunner, plugin: AIPlugin) -> FastAPI:
     @app.get("/api/stats")
     def stats() -> JSONResponse:
         return JSONResponse(runner.get_stats())
+
+    @app.get("/api/source")
+    def get_source() -> JSONResponse:
+        return JSONResponse(runner.get_source_status())
+
+    @app.post("/api/source/start")
+    def start_source(payload: dict) -> JSONResponse:
+        source_type = str(payload.get("type") or "").strip().lower()
+        source_value = payload.get("value")
+        try:
+            status = runner.start_source(source_type, source_value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return JSONResponse(status)
+
+    @app.post("/api/source/stop")
+    def stop_source() -> JSONResponse:
+        return JSONResponse(runner.stop_source())
+
+    @app.post("/api/upload-video")
+    async def upload_video(file: UploadFile = File(...)) -> JSONResponse:
+        """Save a video picked from the *browser's* device to disk on the
+        machine running this lab, and return the path so it can be used as
+        a "Video file" source — start_source() opens paths on this machine,
+        and a browser file input can never hand over a real filesystem path
+        (that's a deliberate browser security restriction, not a bug),
+        so an upload is the only correct way to do this over HTTP.
+        """
+        original_name = Path(file.filename or "upload").name  # strip any path components
+        suffix = Path(original_name).suffix.lower()
+        if suffix not in _ALLOWED_VIDEO_SUFFIXES:
+            suffix = ".mp4"
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        dest_path = UPLOAD_DIR / f"{uuid.uuid4().hex}{suffix}"
+
+        written = 0
+        try:
+            with dest_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > _MAX_UPLOAD_VIDEO_BYTES:
+                        raise ValueError(
+                            f"video exceeds the {_MAX_UPLOAD_VIDEO_BYTES // (1024 * 1024)} MB upload limit"
+                        )
+                    out.write(chunk)
+            if written == 0:
+                raise ValueError("uploaded file is empty")
+        except ValueError as exc:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            dest_path.unlink(missing_ok=True)
+            LOG.exception("video upload failed")
+            raise HTTPException(status_code=503, detail="could not save uploaded video")
+        finally:
+            await file.close()
+
+        return JSONResponse({"path": str(dest_path.resolve()), "size_bytes": written})
 
     @app.get("/api/params")
     def get_params() -> JSONResponse:

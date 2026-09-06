@@ -1,6 +1,7 @@
 # Local, machine-specific state — never commit these.
 data/gallery.json
 data/*.json
+data/uploads/
 models/**/*.onnx
 .venv/
 __pycache__/

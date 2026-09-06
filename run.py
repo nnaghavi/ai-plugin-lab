@@ -10,10 +10,12 @@ What this does, in order:
   1. Load config.yaml.
   2. Build whichever AI Plugin is selected (today: face_recognition — see
      app/plugins/face_recognition/face_recognition_plugin.py).
-  3. Start Stage 6 (RTSP capture) and the pipeline loop in a background
-     thread (app/pipeline_runner.py).
+  3. Start the pipeline loop in a background thread (app/pipeline_runner.py)
+     — idle at first, with no video source running yet.
   4. Serve the live annotated view + control panel over HTTP (app/server.py)
-     until Ctrl+C.
+     until Ctrl+C. Open the page and use its "Video Source" panel (RTSP URL
+     / local webcam / video file) and Start button to begin Stage 6
+     (capture) — see app/capture.py.
 """
 
 from __future__ import annotations
@@ -38,7 +40,6 @@ FACE_RECOGNITION_DIR = PROJECT_ROOT / "app" / "plugins" / "face_recognition"
 sys.path.insert(0, str(FACE_RECOGNITION_DIR))
 
 from app.config import load_config  # noqa: E402
-from app.capture import RtspCapture  # noqa: E402
 from app.pipeline_runner import PipelineRunner  # noqa: E402
 from app.server import create_app  # noqa: E402
 from app.plugin_base import AIPlugin  # noqa: E402
@@ -147,23 +148,30 @@ def main() -> None:
     plugin = build_plugin(config)
 
     camera_config = config["camera"]
-    capture = RtspCapture(
-        camera_config["rtsp_url"],
-        target_fps=float(camera_config.get("target_fps", 5)),
-        frame_width=int(camera_config.get("frame_width", 1280)),
-        frame_height=int(camera_config.get("frame_height", 720)),
-        reconnect_seconds=int(camera_config.get("reconnect_seconds", 3)),
-    )
+    # Applied to whichever source the web UI later starts (RTSP/webcam/
+    # file) — these are capture *quality* settings, not the source itself.
+    capture_defaults = {
+        "target_fps": float(camera_config.get("target_fps", 5)),
+        "frame_width": int(camera_config.get("frame_width", 1280)),
+        "frame_height": int(camera_config.get("frame_height", 720)),
+        "reconnect_seconds": int(camera_config.get("reconnect_seconds", 3)),
+    }
 
-    runner = PipelineRunner(capture, plugin)
+    runner = PipelineRunner(plugin, capture_defaults)
     runner.start()
-    LOG.info("pipeline started with plugin=%s", plugin.name)
+    LOG.info("pipeline runner started with plugin=%s (idle until a source is started)", plugin.name)
+
+    default_rtsp_url = str(camera_config.get("default_rtsp_url") or "").strip()
+    if default_rtsp_url:
+        LOG.info("auto-starting configured default RTSP source")
+        runner.start_source("rtsp", default_rtsp_url)
 
     app = create_app(runner, plugin)
     server_config = config["server"]
     host = server_config.get("host", "0.0.0.0")
     port = int(server_config.get("port", 8000))
     LOG.info("open http://<this-machine-ip>:%d in a browser on the same LAN", port)
+    LOG.info("pick a video source and press Start in the web UI to begin")
 
     try:
         # Blocks until Ctrl+C (uvicorn installs its own SIGINT/SIGTERM

@@ -4,6 +4,13 @@ one background loop, and exposes thread-safe accessors for server.py.
 This file, like overlay.py, is deliberately plugin-agnostic: it only calls
 `plugin.process(frame, ...)` from the AIPlugin interface and draws whatever
 Detections come back.
+
+Unlike the lab's first version, the video source is no longer fixed for the
+process's whole lifetime: the background thread here starts immediately and
+runs idle until the web UI's "Video Source" panel calls start_source() (or
+run.py does, if a default source is configured) — see stop_source()/
+start_source() below. This is what lets you switch between an RTSP camera,
+a local webcam, and a video file without restarting the app.
 """
 
 from __future__ import annotations
@@ -14,67 +21,187 @@ import time
 from typing import Any
 
 import cv2
+import numpy as np
 
-from app.capture import RtspCapture
+from app.capture import VideoSourceCapture
 from app.overlay import draw_overlay
 from app.plugin_base import AIPlugin
 
 LOG = logging.getLogger("pipeline")
 
 
+def _placeholder_jpeg(text: str, width: int = 640, height: int = 360) -> bytes:
+    """A simple static frame shown while no video source is running, so the
+    live view visibly reflects "stopped" instead of freezing on whatever the
+    last real frame happened to be."""
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    frame[:] = (30, 30, 30)
+    cv2.putText(
+        frame, text, (24, height // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (150, 150, 150), 2, cv2.LINE_AA
+    )
+    ok, buffer = cv2.imencode(".jpg", frame)
+    return buffer.tobytes() if ok else b""
+
+
+_STOPPED_JPEG = _placeholder_jpeg("video source stopped")
+
+
 class PipelineRunner:
     def __init__(
         self,
-        capture: RtspCapture,
         plugin: AIPlugin,
+        capture_defaults: dict[str, Any] | None = None,
         jpeg_quality: int = 85,
     ):
-        self.capture = capture
         self.plugin = plugin
         self.jpeg_quality = int(jpeg_quality)
+        # Applied to every capture this runner starts, regardless of which
+        # source type the researcher picks (target_fps, frame size, ...) —
+        # the web UI's Video Source panel only chooses type + value, not
+        # these, to keep that control small and focused.
+        self.capture_defaults = dict(capture_defaults or {})
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
         # One condition variable guards both the latest encoded frame and
         # the latest stats snapshot. server.py's MJPEG endpoint blocks on it
-        # instead of polling, so idle browser tabs cost ~nothing.
+        # (via wait_for_next_jpeg below) instead of polling, so idle browser
+        # tabs cost ~nothing.
         self._condition = threading.Condition()
-        self._latest_jpeg: bytes | None = None
+        self._latest_jpeg: bytes | None = _STOPPED_JPEG
+        # Incremented every time _latest_jpeg changes. Needed because
+        # _latest_jpeg is never None after construction (there's always at
+        # least the "stopped" placeholder) — without a version counter,
+        # a naive "wait only if None" check would never block again once
+        # the placeholder was set, turning the MJPEG stream into a busy
+        # loop re-sending a stale frame. Confirmed this exact bug by
+        # actually clicking Stop in a browser and watching the video freeze
+        # on the last live frame instead of switching to the placeholder.
+        self._frame_version = 0
         self._latest_stats: dict[str, Any] = {}
+
+        # Guards self.capture and self._source_meta, which start_source()/
+        # stop_source() (called from the FastAPI request thread) write and
+        # _run() (the background pipeline thread) reads every iteration.
+        self._capture_lock = threading.Lock()
+        self.capture: VideoSourceCapture | None = None
+        self._source_meta: dict[str, Any] = {"type": None, "value": None}
 
         self._fps_window: list[float] = []
         self._frame_index = 0
 
     def start(self) -> None:
-        self.capture.start()
+        """Start the background processing thread. Idle until start_source()."""
         self._thread = threading.Thread(target=self._run, name="pipeline-runner", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        """Full shutdown for process exit — stops the source too."""
         self._stop_event.set()
+        self.stop_source()
         if self._thread is not None:
             self._thread.join(timeout=5)
-        self.capture.stop()
+
+    # -- video source control (called from server.py's /api/source/*) ----
+
+    def start_source(self, source_type: str, source_value: str) -> dict[str, Any]:
+        """Stop whatever source is currently running (if any) and start a new one."""
+        capture = VideoSourceCapture(source_type, source_value, **self.capture_defaults)
+        self._install_capture(capture, source_type, capture.display_value())
+        capture.start()
+        return self.get_source_status()
+
+    def stop_source(self) -> dict[str, Any]:
+        self._install_capture(None, None, None)
+        with self._condition:
+            self._latest_jpeg = _STOPPED_JPEG
+            self._frame_version += 1
+            self._latest_stats = {"connected": False, "fps": 0.0}
+            self._condition.notify_all()
+        return self.get_source_status()
+
+    def get_source_status(self) -> dict[str, Any]:
+        with self._capture_lock:
+            capture = self.capture
+            meta = dict(self._source_meta)
+        if capture is None:
+            return {**meta, "running": False, "connected": False, "last_error": None}
+        return {
+            **meta,
+            "running": True,
+            "connected": capture.connected,
+            "last_error": capture.last_error,
+        }
+
+    def _install_capture(
+        self,
+        capture: VideoSourceCapture | None,
+        source_type: str | None,
+        display_value: str | None,
+    ) -> None:
+        with self._capture_lock:
+            previous = self.capture
+            self.capture = capture
+            self._source_meta = {"type": source_type, "value": display_value}
+        if previous is not None:
+            try:
+                previous.stop()
+            except Exception:
+                LOG.exception("error stopping previous video source")
 
     def get_latest_jpeg(self, timeout: float = 2.0) -> bytes | None:
+        """Return whatever the latest encoded frame is right now — the
+        "stopped" placeholder if no source has ever produced a real frame
+        yet. There is always *something* to return from construction
+        onward, so this effectively never actually blocks; use
+        wait_for_next_jpeg() instead if you specifically need to wait for
+        the frame to change (e.g. streaming to a browser without busy-looping)."""
         with self._condition:
             if self._latest_jpeg is None:
                 self._condition.wait(timeout=timeout)
             return self._latest_jpeg
 
+    def wait_for_next_jpeg(
+        self, after_version: int | None, timeout: float = 2.0
+    ) -> tuple[bytes | None, int]:
+        """Block (up to timeout) until a frame newer than `after_version` is
+        published, then return (jpeg_bytes, version_of_that_jpeg).
+
+        Pass `after_version=None` the first time to get the current frame
+        immediately without waiting; pass back the version you got each
+        time after that. This is what /stream.mjpg uses so it blocks
+        between real updates instead of busy-looping re-sending an
+        unchanged frame — get_latest_jpeg() alone cannot do this once
+        _latest_jpeg is permanently non-None (see the comment on
+        self._frame_version above; a real bug here was caught by actually
+        clicking Stop in a browser and watching the stream freeze instead
+        of switching to the placeholder)."""
+        with self._condition:
+            if after_version is not None and self._frame_version <= after_version:
+                self._condition.wait(timeout=timeout)
+            return self._latest_jpeg, self._frame_version
+
     def get_stats(self) -> dict[str, Any]:
         with self._condition:
-            return dict(self._latest_stats)
+            stats = dict(self._latest_stats)
+        stats["source"] = self.get_source_status()
+        return stats
 
     # -- internals -----------------------------------------------------
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
-            item = self.capture.read(timeout=1.0)
+            with self._capture_lock:
+                capture = self.capture
+            if capture is None:
+                time.sleep(0.2)
+                continue
+
+            item = capture.read(timeout=1.0)
             if item is None:
-                # No frame yet (camera still connecting/reconnecting) — let
-                # the stats panel reflect that instead of going stale/silent.
+                # Source still connecting/reconnecting, or was stopped in
+                # between — either way, nothing new to draw this tick.
                 self._publish_idle_stats()
                 continue
 
@@ -95,8 +222,8 @@ class PipelineRunner:
                 stats: dict[str, Any] = {
                     **result.stats,
                     "fps": self._update_fps(),
-                    "connected": self.capture.connected,
-                    "last_capture_error": self.capture.last_error,
+                    "connected": capture.connected,
+                    "last_capture_error": capture.last_error,
                 }
 
                 annotated = draw_overlay(frame, result.detections, stats, self.plugin.name)
@@ -111,6 +238,7 @@ class PipelineRunner:
 
                 with self._condition:
                     self._latest_jpeg = buffer.tobytes()
+                    self._frame_version += 1
                     self._latest_stats = stats
                     self._condition.notify_all()
             except Exception:
@@ -118,12 +246,14 @@ class PipelineRunner:
                 continue
 
     def _publish_idle_stats(self) -> None:
+        with self._capture_lock:
+            capture = self.capture
         with self._condition:
             self._latest_stats = {
                 **self._latest_stats,
                 "fps": 0.0,
-                "connected": self.capture.connected,
-                "last_capture_error": self.capture.last_error,
+                "connected": capture.connected if capture else False,
+                "last_capture_error": capture.last_error if capture else None,
             }
             self._condition.notify_all()
 

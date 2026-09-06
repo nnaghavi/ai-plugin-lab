@@ -5,10 +5,14 @@
 #   python run.py --config config.gpu.yaml
 
 camera:
+  # Optional. If set, this RTSP URL is started automatically at boot — you
+  # can still Stop it and switch to a webcam/file/different URL from the
+  # web UI's "Video Source" panel afterward. Leave empty ("") to start idle
+  # and pick a source yourself in the browser every time.
   # rtsp://user:password@camera-ip:554/... — the camera and this machine
   # must be reachable on the same LAN, since this lab has no Cloud/MediaMTX
   # relay in between (unlike production).
-  rtsp_url: "rtsp://user:password@192.168.1.50:554/Streaming/Channels/101"
+  default_rtsp_url: ""
 
   # How many frames per second this lab actually *processes*. The camera
   # itself may deliver more; extra frames are read and discarded so the

@@ -22,17 +22,46 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import app.server as server_module  # noqa: E402
 from app.server import create_app  # noqa: E402
 
 
 class StubRunner:
-    """Minimal stand-in for PipelineRunner — server.py only needs these two methods."""
+    """Minimal stand-in for PipelineRunner — server.py only needs these methods."""
 
     def __init__(self):
         self.stats = {"fps": 12.3, "detections": 1, "active_tracks": 1, "connected": True}
+        self._source_running = False
+        self._source_type = None
+        self._source_value = None
 
     def get_latest_jpeg(self, timeout: float = 2.0):
         return b"\xff\xd8\xff\xd9"  # minimal (invalid but non-empty) JPEG bytes
+
+    def get_source_status(self):
+        return {
+            "type": self._source_type,
+            "value": self._source_value,
+            "running": self._source_running,
+            "connected": self._source_running,
+            "last_error": None,
+        }
+
+    def start_source(self, source_type, source_value):
+        if source_type not in {"rtsp", "webcam", "file"}:
+            raise ValueError(f"unknown source_type: {source_type!r}")
+        if not str(source_value or "").strip():
+            raise ValueError("value is required")
+        self._source_running = True
+        self._source_type = source_type
+        self._source_value = source_value
+        return self.get_source_status()
+
+    def stop_source(self):
+        self._source_running = False
+        self._source_type = None
+        self._source_value = None
+        return self.get_source_status()
 
     def get_stats(self):
         return dict(self.stats)
@@ -89,6 +118,85 @@ class ServerIntegrationTests(unittest.TestCase):
         response = self.client.get("/api/stats")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["detections"], 1)
+
+    def test_source_starts_stopped(self):
+        response = self.client.get("/api/source")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["running"])
+
+    def test_source_start_and_stop(self):
+        response = self.client.post(
+            "/api/source/start", json={"type": "file", "value": "/tmp/sample.mp4"}
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["running"])
+        self.assertEqual(body["type"], "file")
+
+        response = self.client.get("/api/source")
+        self.assertTrue(response.json()["running"])
+
+        response = self.client.post("/api/source/stop")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["running"])
+
+    def test_source_start_rejects_bad_type(self):
+        response = self.client.post(
+            "/api/source/start", json={"type": "not-a-type", "value": "x"}
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_source_start_rejects_empty_value(self):
+        response = self.client.post("/api/source/start", json={"type": "rtsp", "value": ""})
+        self.assertEqual(response.status_code, 400)
+
+    def test_upload_video_success_returns_a_usable_path(self):
+        content = b"fake video bytes for upload test"
+        response = self.client.post(
+            "/api/upload-video",
+            files={"file": ("clip.mp4", content, "video/mp4")},
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        saved_path = Path(body["path"])
+        try:
+            self.assertTrue(saved_path.is_file())
+            self.assertEqual(body["size_bytes"], len(content))
+            self.assertEqual(saved_path.read_bytes(), content)
+        finally:
+            saved_path.unlink(missing_ok=True)
+
+    def test_upload_video_rejects_empty_file(self):
+        response = self.client.post(
+            "/api/upload-video",
+            files={"file": ("clip.mp4", b"", "video/mp4")},
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_upload_video_enforces_size_limit(self):
+        original_limit = server_module._MAX_UPLOAD_VIDEO_BYTES
+        server_module._MAX_UPLOAD_VIDEO_BYTES = 10
+        try:
+            response = self.client.post(
+                "/api/upload-video",
+                files={"file": ("clip.mp4", b"x" * 100, "video/mp4")},
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("upload limit", response.json()["detail"])
+        finally:
+            server_module._MAX_UPLOAD_VIDEO_BYTES = original_limit
+
+    def test_upload_video_unknown_extension_falls_back_to_mp4(self):
+        response = self.client.post(
+            "/api/upload-video",
+            files={"file": ("clip.weirdext", b"some bytes", "application/octet-stream")},
+        )
+        self.assertEqual(response.status_code, 200)
+        saved_path = Path(response.json()["path"])
+        try:
+            self.assertEqual(saved_path.suffix, ".mp4")
+        finally:
+            saved_path.unlink(missing_ok=True)
 
     def test_get_and_set_params(self):
         response = self.client.get("/api/params")

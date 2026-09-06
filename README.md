@@ -15,54 +15,58 @@ later as siblings under `app/plugins/` without touching anything else — see
 ## ⚠️ Read this before anything else — what's actually been tested
 
 This lab was first written on a Windows machine with no Python interpreter
-at all, so the initial version was unverified. Python 3.11 has since been
-installed on that same machine and used to actually exercise as much of
-this lab as possible **without a camera, without InsightFace model weights,
-and without Ubuntu/GPU** — here's exactly what that covered:
+at all. Python 3.11 has since been installed on that same machine and used
+to actually exercise this lab as thoroughly as possible **without a real
+camera, real webcam, or Ubuntu/GPU** — including downloading the real
+InsightFace `buffalo_l` weights and running the whole app for real in a
+browser. Here's exactly what that covered, and what's genuinely still open:
 
-- **The full test suite (26 tests, all passing)** — `tests/test_gallery.py`,
-  `test_recognizer.py`, `test_overlay.py` (no ML deps needed), plus
-  `test_pipeline_runner.py` (a fake capture + a stub plugin driven through
-  the *real* background thread, JPEG encoding, and stats hand-off) and
-  `test_server_integration.py` (every FastAPI route hit through a real HTTP
-  test client, with a stub plugin standing in for InsightFace).
+- **The full test suite (36 tests, all passing)**, including the video
+  source Start/Stop control (`test_pipeline_runner.py`,
+  `test_server_integration.py`), the local gallery/recognizer decision
+  logic, and the drawing code.
 - **The full dependency install, from a clean venv, twice** — including
   finding and fixing a real conflict: `insightface==1.0.1`'s own package
   metadata unconditionally requires plain `opencv-python` (GUI build), which
   collides with the `opencv-python-headless` this lab (and production's own
   `cloud/services/face-worker/requirements.txt`) is pinned to. See the long
-  comment at the top of `requirements.txt` and `install.sh` for the fix
-  (install insightface's real dependencies first, then `insightface
-  --no-deps`) — **worth checking whether production's Docker image is
-  actually affected too**, since its requirements.txt has the exact same
-  latent conflict; I could not check that from here.
-- **Two real bugs found and fixed via actual execution** in
-  `app/pipeline_runner.py`: a `ZeroDivisionError` in the FPS calculation
-  when two frames land on the same `time.monotonic()` tick, and — more
-  importantly — that this exception was escaping the only try/except in the
-  frame loop, silently killing the whole background pipeline thread (the
-  web UI would freeze on the last frame forever with no visible error).
-  Both are fixed and covered by `test_pipeline_runner.py` now.
-- **`run.py`'s full wiring** (config loading → plugin construction →
-  detector/embedder construction) confirmed to run correctly end-to-end up
-  to the point where it needs a real model file, where it fails with
-  exactly the clear `FileNotFoundError` the code is supposed to produce —
-  not a confusing crash somewhere deeper in InsightFace/ONNX Runtime.
-- **`app/capture.py` against an unreachable RTSP address**, confirmed to
-  reconnect-loop correctly and report a clear error rather than hang or
-  crash — with one real, worth-knowing finding: OpenCV's FFmpeg backend
-  takes **~30 seconds** to give up on a non-responding host before the
-  first retry (confirmed directly; the `CAP_PROP_OPEN_TIMEOUT_MSEC` /
-  `CAP_PROP_READ_TIMEOUT_MSEC` properties do **not** shorten this in this
-  build, also confirmed directly, not just assumed) — expect the same delay
-  before you see a connection error if you mistype your camera's IP.
+  comment at the top of `requirements.txt` and `install.sh` for the fix —
+  **worth checking whether production's Docker image is actually affected
+  too**, since its requirements.txt has the exact same latent conflict; I
+  could not check that from here.
+- **Real InsightFace models downloaded and run for real**: the actual
+  `buffalo_l` `det_10g.onnx`/`w600k_r50.onnx` weights, loaded through this
+  lab's exact code, ran a real `detect()` call successfully (correctly
+  finding 0 faces in synthetic/non-face test input).
+- **The whole app run end-to-end in a real browser**, with no camera
+  available: a synthetic (non-face) test video stood in for a camera. Real
+  MJPEG streaming, real stats/parameter panels, and the real
+  `/api/enroll/image` path (uploading a face-less image correctly returned
+  `400: no face found in the uploaded image`, proving the real detector
+  path, not a stub) all confirmed working.
+- **The new Video Source panel's Start/Stop control, driven through the
+  actual browser UI against the actual running server**: switching input
+  type, entering a value, Start, Stop, and Start again all confirmed
+  working end-to-end, including a *real bug found this way*: after Stop,
+  the live view kept showing the last frame forever instead of a "stopped"
+  placeholder. Root cause: once `_latest_jpeg` is always non-`None` (so the
+  placeholder shows immediately on load), the old `is None`-gated wait could
+  never block again, turning the MJPEG stream into a busy loop re-sending
+  stale bytes. Fixed with a frame-version counter
+  (`PipelineRunner.wait_for_next_jpeg`) and re-verified both by automated
+  test and by clicking Stop again in the browser.
+- Two earlier bugs (a `ZeroDivisionError` in FPS calculation, and an
+  exception silently killing the whole pipeline thread) and the
+  ~30-second OpenCV/FFmpeg connect timeout on an unreachable host — see
+  git history / ask if you want the details again.
 
-**What is still genuinely untested and needs your Ubuntu machine**: a real
-camera, InsightFace with real `buffalo_l` weights (detection/embedding
-quality, alignment correctness), the GPU/CUDA path, and the actual
-annotated video in a browser. Please still follow **Step-by-step first
-run** below in order — it's now shorter than it was, but the camera/model
-steps are exactly the parts that couldn't be checked here.
+**What is still genuinely untested and needs your machine**: a *real*
+camera or webcam with a real face in front of it (this dev machine has
+neither), the actual recognition/enrollment quality against real faces, and
+the GPU/CUDA path. The local-webcam source type specifically has only been
+confirmed to correctly report "no camera found" when none exists — not
+against real webcam hardware; see the note in step 5 below. Please still
+follow **Step-by-step first run** below in order.
 
 If you hit an import error, a signature mismatch, or an obviously wrong
 assumption about your environment, that's expected work for a first run —
@@ -170,26 +174,66 @@ Without these, `python run.py` fails immediately with a clear
 `FileNotFoundError: SCRFD model not found or invalid: ...` (confirmed) —
 if you see anything else here, that's new information.
 
-### 4. Edit config.yaml
-
-At minimum, set `camera.rtsp_url` to the URL that worked in step 2.
-
-### 5. Run it
+### 4. Run it
 
 ```bash
 python run.py
 ```
 
-Watch the terminal log — it will tell you if the InsightFace models failed
-to load, or the RTSP stream is reconnecting. Once it says
+`run.py` no longer needs a camera URL up front — it starts the web server
+idle (the live view shows a "video source stopped" placeholder) and waits
+for you to pick a source in the browser. Watch the terminal log for
+InsightFace model load errors. Once it says
 `open http://<this-machine-ip>:8000 in a browser`, open that URL (or
 `http://localhost:8000` if you're on the same machine) from a browser on
 the same LAN.
 
-You should see the live camera feed with face boxes, track IDs, and a
-recognition label (initially "unknown" or "too small / low quality" for
-everyone, since the gallery starts empty) drawn on top, plus an FPS/timing
-HUD in the corner.
+### 5. Pick a video source and press Start
+
+The "Video source" panel (above Live view) has three input types:
+
+| Type | Value | Notes |
+|---|---|---|
+| RTSP URL | `rtsp://user:pass@ip:554/...` | The real production case — camera and this machine on the same LAN. |
+| Local webcam | a device index, e.g. `0` | A camera attached to the machine running this lab. Confirmed the *code path* is correct, but not tested against real webcam hardware — see below. |
+| Video file | a path on the machine running this lab, **or** pick a file from your own device via the "...or choose a file from this device" button | No camera needed at all — good for a first smoke test, confirmed working end-to-end. |
+
+The file-picker button uploads your chosen video to the lab's server (saved
+under `data/uploads/`, capped at 500 MB) and fills in the path field for
+you — a browser file input can never hand over a real filesystem path (a
+deliberate browser security restriction, not a limitation of this lab), so
+this upload step is the only correct way to use a file picker at all. If
+the browser running your terminal/GUI is on a *different* machine than the
+one running `python run.py`, this is also the only way to use a local file
+as a source, since typing a path only works for paths that exist on the
+server machine. Uploaded files are not cleaned up automatically — delete
+`data/uploads/` yourself once you're done with a clip.
+
+Pick a type, fill in the value, and press **Start**. The status line next
+to the button shows `running — connecting…` then `running — connected` (or
+an error) as `app/capture.py` opens the source; the live view switches from
+the placeholder to the real annotated feed once the first frame arrives —
+this can take a couple of seconds even on success (see the Troubleshooting
+note on OpenCV's own connect timeout). Press **Stop** at any time to
+release the source and return to idle without restarting the process; you
+can then start a different source (or the same one again) without
+restarting `run.py`. `config.yaml`'s optional `camera.default_rtsp_url`, if
+set, is started automatically at boot instead of waiting for you to click
+Start — you can still Stop and switch sources afterward either way.
+
+You should see the live feed with face boxes, track IDs, and a recognition
+label (initially "unknown" or "too small / low quality" for everyone,
+since the gallery starts empty) drawn on top, plus an FPS/timing HUD in
+the corner.
+
+**Webcam note**: the local-webcam code path (`app/capture.py`'s
+`VideoSourceCapture._open()`, using `cv2.CAP_DSHOW` on Windows /
+`cv2.CAP_V4L2` on Linux) was written carefully but this development machine
+has no webcam attached, so it could only be confirmed to correctly report
+"not opened" when no camera exists — not against a real device. If it
+doesn't work on your first try, check the device index (`0` is usually the
+first/only camera; try `1`, `2`, ... if you have more than one) and tell me
+what error you see.
 
 ## Adding a face
 

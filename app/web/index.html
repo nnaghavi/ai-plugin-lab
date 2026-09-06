@@ -129,6 +129,37 @@
   <!-- ============================== Left column: live view ============================== -->
   <section>
     <div class="panel">
+      <h2>Video source</h2>
+      <label for="source-type">Input type</label>
+      <select id="source-type">
+        <option value="rtsp">RTSP URL</option>
+        <option value="webcam">Local webcam</option>
+        <option value="file">Video file</option>
+      </select>
+
+      <div class="source-value" id="source-value-rtsp">
+        <label for="source-value-rtsp-input">RTSP URL</label>
+        <input type="text" id="source-value-rtsp-input" placeholder="rtsp://user:password@192.168.1.50:554/Streaming/Channels/101">
+      </div>
+      <div class="source-value" id="source-value-webcam" hidden>
+        <label for="source-value-webcam-input">Webcam device index</label>
+        <input type="number" id="source-value-webcam-input" value="0" min="0" step="1">
+        <p class="muted" style="margin-top:4px">Usually 0 for the first/only camera.</p>
+      </div>
+      <div class="source-value" id="source-value-file" hidden>
+        <label for="source-value-file-input">Video file path (on the machine running this lab)</label>
+        <input type="text" id="source-value-file-input" placeholder="/home/user/sample.mp4">
+        <label for="source-value-file-picker" style="margin-top:8px">...or choose a file from this device</label>
+        <input type="file" id="source-value-file-picker" accept="video/*">
+        <div id="file-upload-msg" class="msg"></div>
+      </div>
+
+      <button type="button" id="source-toggle">Start</button>
+      <span class="muted" id="source-status" style="margin-left:8px">stopped</span>
+      <div id="source-msg" class="msg"></div>
+    </div>
+
+    <div class="panel">
       <h2>Live view</h2>
       <div id="stream-wrap">
         <img id="stream" src="/stream.mjpg" alt="live annotated camera stream">
@@ -215,10 +246,112 @@ async function refreshStats() {
     const stats = await response.json();
     renderStats(stats);
     renderTrackPicker(stats.tracks || []);
+    renderSourceStatus(stats.source || {});
   } catch (err) {
     // Server briefly unreachable (e.g. during a restart) - stay quiet and retry.
   }
 }
+
+// -- video source --------------------------------------------------------
+const SOURCE_VALUE_INPUT_ID = {
+  rtsp: 'source-value-rtsp-input',
+  webcam: 'source-value-webcam-input',
+  file: 'source-value-file-input',
+};
+let sourceRunning = false;
+
+function currentSourceType() {
+  return document.getElementById('source-type').value;
+}
+
+function showSourceValueFields() {
+  const type = currentSourceType();
+  for (const key of Object.keys(SOURCE_VALUE_INPUT_ID)) {
+    document.getElementById(`source-value-${key}`).hidden = key !== type;
+  }
+}
+
+function renderSourceStatus(source) {
+  const statusEl = document.getElementById('source-status');
+  const toggleBtn = document.getElementById('source-toggle');
+  sourceRunning = !!source.running;
+  toggleBtn.textContent = sourceRunning ? 'Stop' : 'Start';
+
+  if (!sourceRunning) {
+    statusEl.textContent = 'stopped';
+  } else if (source.connected) {
+    statusEl.textContent = `running — connected (${source.type}: ${source.value})`;
+  } else {
+    statusEl.textContent = `running — connecting… (${source.type}: ${source.value})`;
+  }
+  if (source.last_error) {
+    statusEl.textContent += ` — last error: ${source.last_error}`;
+  }
+
+  // Prevent changing the source type/value while one is active; Stop first.
+  document.getElementById('source-type').disabled = sourceRunning;
+  for (const inputId of Object.values(SOURCE_VALUE_INPUT_ID)) {
+    document.getElementById(inputId).disabled = sourceRunning;
+  }
+  document.getElementById('source-value-file-picker').disabled = sourceRunning;
+}
+
+document.getElementById('source-type').addEventListener('change', showSourceValueFields);
+showSourceValueFields();
+
+// A browser file input can only ever hand over the file's *contents*, never
+// a real filesystem path (that's a deliberate browser security
+// restriction) — so picking a file here uploads it to this lab's server,
+// which saves it under data/uploads/ and hands back a real path on that
+// machine, which is what start_source() actually needs.
+document.getElementById('source-value-file-picker').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  const msg = document.getElementById('file-upload-msg');
+  if (!file) return;
+  msg.textContent = `uploading ${file.name}…`;
+  msg.className = 'msg';
+  const body = new FormData();
+  body.append('file', file);
+  try {
+    const response = await fetch('/api/upload-video', { method: 'POST', body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || 'upload failed');
+    document.getElementById('source-value-file-input').value = data.path;
+    msg.textContent = `uploaded ${file.name} (${(data.size_bytes / (1024 * 1024)).toFixed(1)} MB) — click Start to use it.`;
+    msg.className = 'msg ok';
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'msg err';
+  }
+});
+
+document.getElementById('source-toggle').addEventListener('click', async () => {
+  const msg = document.getElementById('source-msg');
+  msg.textContent = '';
+  try {
+    if (sourceRunning) {
+      await fetch('/api/source/stop', { method: 'POST' });
+    } else {
+      const type = currentSourceType();
+      const value = document.getElementById(SOURCE_VALUE_INPUT_ID[type]).value.trim();
+      if (!value) {
+        msg.textContent = 'enter a value for the selected source type first';
+        msg.className = 'msg err';
+        return;
+      }
+      const response = await fetch('/api/source/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, value }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'could not start source');
+    }
+    refreshStats();
+  } catch (err) {
+    msg.textContent = err.message; msg.className = 'msg err';
+  }
+});
 
 function renderStats(stats) {
   const grid = document.getElementById('stats-grid');
